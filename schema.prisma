@@ -152,11 +152,13 @@ model Message {
   editedAt       DateTime?
   isDeleted      Boolean      @default(false)
   expiresAt      DateTime?
+  clientMessageId String?     @db.VarChar(64)
   starredBy      StarredMessage[]
   deletedAt      DateTime?
   createdAt      DateTime     @default(now())
   updatedAt      DateTime     @updatedAt
 
+  @@unique([senderId, clientMessageId])
   @@index([senderId])
   @@index([conversationId])
   @@index([conversationId, createdAt])
