@@ -118,12 +118,152 @@ router.post('/upload', uploadRateLimit, (req, res, next) => {
     const userId = req.user?.id || req.userId;
     if (!req.file) return res.status(400).json({ error: 'Choose a file first' });
     const mimeType = String(req.file.mimetype || '').toLowerCase().split(';')[0];
-    if (!dmMimeTypes.has(mimeType)) return res.status(400).json({ error: 'This file type is not supported' });
-    // rest of upload logic continues in full file...
-    res.status(501).json({ error: 'Upload handler incomplete in this push - full file required' });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
+    const fileUrl = `data:${mimeType};base64,${req.file.buffer.toString('base64')}`;
+    const attachment = await prisma.attachment.create({
+      data: {
+        uploadedBy: userId,
+        fileName: String(req.file.originalname || 'attachment').slice(0, 255),
+        fileSize: BigInt(req.file.size || 0),
+        fileType: String(mimeType.split('/')[1] || 'file').slice(0, 100),
+        fileUrl,
+        mimeType: mimeType.slice(0, 100),
+      },
+    });
+    return res.status(201).json({ success: true, data: { attachment: {
+      id: attachment.id, fileUrl: attachment.fileUrl, mimeType: attachment.mimeType,
+      fileName: attachment.fileName, fileSize: Number(attachment.fileSize),
+    } } });
+  } catch (error) {
+    console.error('[one-to-one] upload:', error?.message || error);
+    return res.status(500).json({ error: 'Could not upload this file' });
   }
 });
 
-export default router;
+router.get('/conversations/:conversationId/messages', async (req, res) => {
+  try {
+    const userId = req.user?.id || req.userId;
+    const access = await getConversation(req.params.conversationId, userId);
+    if (access.error) return res.status(access.status).json({ error: access.error });
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 80, 1), 100);
+    const rows = await prisma.message.findMany({
+      where: {
+        conversationId: access.conversation.id,
+        isDeleted: false,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }],
+      },
+      orderBy: { createdAt: 'desc' }, take: limit,
+      include: {
+        sender: { select: { id: true, username: true, displayName: true, avatar: true, avatarColor: true } },
+        replyTo: { select: { id: true, content: true, isDeleted: true, sender: { select: { displayName: true } } } },
+        reactions: true, attachments: true,
+      },
+    });
+    const ids = rows.map((m) => m.id);
+    const [hidden, stars] = await Promise.all([
+      prisma.messageHide.findMany({ where: { userId, messageId: { in: ids } }, select: { messageId: true } }),
+      prisma.starredMessage.findMany({ where: { userId, messageId: { in: ids } }, select: { messageId: true } }),
+    ]);
+    const hiddenIds = new Set(hidden.map((x) => x.messageId));
+    const starredIds = new Set(stars.map((x) => x.messageId));
+    const messages = rows.filter((m) => !hiddenIds.has(m.id)).reverse().map((m) => ({
+      ...m, isStarredByMe: starredIds.has(m.id),
+      attachments: (m.attachments || []).map((a) => ({ ...a, fileSize: typeof a.fileSize === 'bigint' ? Number(a.fileSize) : a.fileSize })),
+    }));
+    return res.json({ success: true, data: { messages, total: messages.length, limit } });
+  } catch (error) {
+    console.error('[one-to-one] load messages:', error?.message || error);
+    return res.status(500).json({ error: 'Could not load messages' });
+  }
+});
+
+router.post('/conversations/:conversationId/messages', async (req, res) => {
+  try {
+    const userId = req.user?.id || req.userId;
+    const access = await getConversation(req.params.conversationId, userId);
+    if (access.error) return res.status(access.status).json({ error: access.error });
+    const conversation = access.conversation;
+    const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
+    const replyToId = req.body?.replyToId ? String(req.body.replyToId) : null;
+    const requestedKind = String(req.body?.kind || 'text').toLowerCase();
+    const attachmentIds = Array.isArray(req.body?.attachmentIds)
+      ? [...new Set(req.body.attachmentIds.map((id) => String(id).trim()).filter(Boolean))]
+      : [];
+    const clientMessageId = req.body?.clientMessageId || req.body?.client_message_id || null;
+
+    if ((!content && !attachmentIds.length) || content.length > 5000) {
+      return res.status(400).json({ error: 'Enter a message or attach a file', code: 'EMPTY_CONTENT' });
+    }
+    if (!attachmentIds.length && !['text', 'sticker'].includes(requestedKind)) {
+      return res.status(400).json({ error: 'Unsupported message type', code: 'INVALID_MESSAGE_KIND' });
+    }
+
+    if (attachmentIds.length) {
+      const pending = await prisma.attachment.findMany({
+        where: { id: { in: attachmentIds }, uploadedBy: userId, messageId: null },
+      });
+      if (pending.length !== attachmentIds.length) {
+        return res.status(400).json({ error: 'One or more attachments are unavailable', code: 'ATTACHMENT_UNAVAILABLE' });
+      }
+      if (pending.some((item) => !dmMimeTypes.has(String(item.mimeType || '').toLowerCase().split(';')[0]))) {
+        return res.status(400).json({ error: 'One or more attachments use an unsupported file type', code: 'ATTACHMENT_TYPE_UNSUPPORTED' });
+      }
+    }
+
+    const now = new Date();
+    const expiresAt = conversation.disappearingSeconds
+      ? new Date(now.getTime() + conversation.disappearingSeconds * 1000)
+      : null;
+
+    let kind = requestedKind === 'sticker' ? 'sticker' : 'text';
+    if (attachmentIds.length) kind = 'file';
+
+    const io = req.app.get('io');
+    const result = await createAndBroadcastMessage(prisma, io, {
+      userId,
+      conversationId: conversation.id,
+      content,
+      replyToId,
+      attachmentIds,
+      clientMessageId,
+      kind,
+      expiresAt,
+    });
+
+    if (attachmentIds.length && result.message?.attachments?.length && !result.duplicate) {
+      try {
+        const atts = result.message.attachments;
+        const kindForMime = (mime) => {
+          if (!mime) return 'file';
+          if (String(mime).startsWith('audio/')) return 'audio';
+          if (mime === 'image/gif') return 'gif';
+          if (String(mime).startsWith('image/')) return 'photo';
+          return 'file';
+        };
+        const refined = atts.length === 1 ? kindForMime(atts[0].mimeType) : 'file';
+        if (refined !== result.message.kind) {
+          await prisma.message.update({ where: { id: result.message.id }, data: { kind: refined } });
+          result.message.kind = refined;
+        }
+      } catch (_) {}
+    }
+
+    const status = result.duplicate ? 200 : 201;
+    return res.status(status).json({
+      success: true,
+      data: { message: { ...result.message, isStarredByMe: false } },
+      ...(result.duplicate ? { duplicate: true } : {}),
+    });
+  } catch (error) {
+    if (error?.code === 'ATTACHMENT_UNAVAILABLE') {
+      return res.status(400).json({ error: 'One or more attachments are unavailable', code: error.code });
+    }
+    if (error?.code === 'ATTACHMENT_TYPE_UNSUPPORTED') {
+      return res.status(400).json({ error: 'One or more attachments use an unsupported file type', code: error.code });
+    }
+    if (error?.status && error.status < 500) {
+      return res.status(error.status).json({ error: error.message, code: error.code });
+    }
+    console.error('[one-to-one] send message:', error?.message || error);
+    return res.status(500).json({ error: 'Could not send message', code: 'SEND_ERROR' });
+  }
+});
