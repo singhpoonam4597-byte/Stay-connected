@@ -1,5 +1,5 @@
 import { rateLimit } from './scale.js';
-import { notifyNewMessage } from './notifications.js';
+import { createAndBroadcastMessage } from './messageService.js';
 
 export const initChatHandler = (io, prismaClient) => {
   io.on('connection', (socket) => {
@@ -40,162 +40,49 @@ export const initChatHandler = (io, prismaClient) => {
       socket.emit('left:conversation', { conversationId });
     });
 
-    socket.on('send:message', async (data) => {
+    socket.on('send:message', async (data = {}) => {
       try {
         const rl = rateLimit(`socket-msg:${userId}`, { limit: 40, windowMs: 60_000 });
         if (!rl.ok) {
-          socket.emit('error', { message: 'Sending too fast' });
+          socket.emit('error', { message: 'Sending too fast', code: 'RATE_LIMIT' });
           return;
         }
 
-        const { conversationId, groupId, content, replyToId } = data;
+        const {
+          conversationId,
+          groupId,
+          content,
+          replyToId,
+          attachmentIds,
+          clientMessageId,
+          kind,
+        } = data;
 
-        if (!content || !String(content).trim()) {
-          socket.emit('error', { message: 'Message content is required' });
-          return;
-        }
+        const result = await createAndBroadcastMessage(prismaClient, io, {
+          userId,
+          conversationId: conversationId || null,
+          groupId: groupId || null,
+          content: content || '',
+          replyToId: replyToId || null,
+          attachmentIds: attachmentIds || [],
+          clientMessageId: clientMessageId || null,
+          kind: kind || 'text',
+        });
 
-        if (!conversationId && !groupId) {
-          socket.emit('error', { message: 'Conversation or group required' });
-          return;
-        }
-
-        let message;
-
-        if (conversationId) {
-          const conversation = await prismaClient.conversation.findUnique({
-            where: { id: conversationId },
-          });
-
-          if (!conversation) {
-            socket.emit('error', { message: 'Conversation not found' });
-            return;
-          }
-          if (conversation.user1Id !== userId && conversation.user2Id !== userId) {
-            socket.emit('error', { message: 'No access to this conversation' });
-            return;
-          }
-
-          const otherId =
-            conversation.user1Id === userId ? conversation.user2Id : conversation.user1Id;
-
-          message = await prismaClient.message.create({
-            data: {
-              content: content.trim(),
-              senderId: userId,
-              conversationId,
-              replyToId: replyToId || null,
-            },
-            include: {
-              sender: {
-                select: { id: true, username: true, displayName: true, avatar: true },
-              },
-              replyTo: {
-                select: {
-                  id: true,
-                  content: true,
-                  isDeleted: true,
-                  sender: { select: { displayName: true } },
-                },
-              },
-            },
-          });
-
-          await prismaClient.conversation.update({
-            where: { id: conversationId },
-            data: {
-              lastMessage: content.trim().substring(0, 100),
-              lastMessageAt: new Date(),
-              lastMessageBy: userId,
-            },
-          });
-
-          const payload = { message, conversationId };
-          io.to(`conversation:${conversationId}`).emit('message:new', payload);
-          io.to(`user:${userId}`).emit('message:new', payload);
-          if (otherId) {
-            io.to(`user:${otherId}`).emit('message:new', payload);
-            const sName =
-              message.sender?.displayName ||
-              message.sender?.username ||
-              'Someone';
-            notifyNewMessage(prismaClient, io, {
-              recipientId: otherId,
-              senderId: userId,
-              senderName: sName,
-              content: message.content,
-              conversationId,
-            }).catch(() => {});
-          }
-        } else if (groupId) {
-          const group = await prismaClient.group.findUnique({
-            where: { id: groupId },
-            include: { members: true },
-          });
-
-          if (!group) {
-            socket.emit('error', { message: 'Group not found' });
-            return;
-          }
-          const isMember = (group.members || []).some((m) => m.userId === userId);
-          if (!isMember) {
-            socket.emit('error', { message: 'No access to this group' });
-            return;
-          }
-
-          message = await prismaClient.message.create({
-            data: {
-              content: content.trim(),
-              senderId: userId,
-              groupId,
-              replyToId: replyToId || null,
-            },
-            include: {
-              sender: {
-                select: { id: true, username: true, displayName: true, avatar: true },
-              },
-              replyTo: {
-                select: {
-                  id: true,
-                  content: true,
-                  isDeleted: true,
-                  sender: { select: { displayName: true } },
-                },
-              },
-            },
-          });
-
-          await prismaClient.group.update({
-            where: { id: groupId },
-            data: { updatedAt: new Date() },
-          });
-
-          const payload = { message, groupId };
-          io.to(`group:${groupId}`).emit('message:new', payload);
-          const sName =
-            message.sender?.displayName ||
-            message.sender?.username ||
-            'Someone';
-          for (const m of group.members || []) {
-            if (m.userId) io.to(`user:${m.userId}`).emit('message:new', payload);
-            if (m.userId && m.userId !== userId) {
-              notifyNewMessage(prismaClient, io, {
-                recipientId: m.userId,
-                senderId: userId,
-                senderName: sName,
-                content: message.content,
-                groupId,
-              }).catch(() => {});
-            }
-          }
-        }
-
-        if (message) {
-          socket.emit('message:sent', { messageId: message.id });
-        }
+        socket.emit('message:sent', {
+          messageId: result.message.id,
+          clientMessageId: result.message.clientMessageId || clientMessageId || null,
+          message: result.message,
+          duplicate: !!result.duplicate,
+          conversationId: result.conversationId,
+          groupId: result.groupId,
+        });
       } catch (error) {
         console.error('Send message error:', error);
-        socket.emit('error', { message: 'Failed to send message' });
+        socket.emit('error', {
+          message: error.message || 'Failed to send message',
+          code: error.code || 'SEND_ERROR',
+        });
       }
     });
 
