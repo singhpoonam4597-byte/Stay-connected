@@ -49,6 +49,14 @@ function normalizeClientMessageId(raw) {
 /**
  * Create a message with optional clientMessageId idempotency.
  * Returns { message, duplicate, conversationId, groupId, peerIds }.
+ *
+ * Idempotency notes:
+ * - DB unique is (senderId, clientMessageId) — sender-wide.
+ * - Application ALWAYS validates that an existing row targets the same
+ *   conversationId or groupId before treating the request as a duplicate.
+ * - Cross-destination reuse returns 409 CLIENT_MESSAGE_ID_REUSED.
+ * - Duplicate short-circuit and race recovery never broadcast or notify.
+ * - Broadcast/notify run only after a successful transaction commit on a new row.
  */
 export async function createAndBroadcastMessage(prisma, io, opts) {
   const {
@@ -98,6 +106,7 @@ export async function createAndBroadcastMessage(prisma, io, opts) {
     throw err;
   }
 
+  // --- Idempotency short-circuit (no broadcast, no notify) ---
   if (clientMessageId) {
     const existing = await prisma.message.findFirst({
       where: { senderId: userId, clientMessageId },
@@ -108,9 +117,8 @@ export async function createAndBroadcastMessage(prisma, io, opts) {
         (conversationId && existing.conversationId === conversationId) ||
         (groupId && existing.groupId === groupId);
       if (sameTarget) {
-        const safe = serializeMessage(existing);
         return {
-          message: safe,
+          message: serializeMessage(existing),
           duplicate: true,
           conversationId: existing.conversationId || null,
           groupId: existing.groupId || null,
@@ -201,9 +209,8 @@ export async function createAndBroadcastMessage(prisma, io, opts) {
   let message;
   try {
     message = await prisma.$transaction(async (tx) => {
-      let attachments = [];
       if (hasAttachments) {
-        attachments = await tx.attachment.findMany({
+        const attachments = await tx.attachment.findMany({
           where: { id: { in: attachmentIds }, uploadedBy: userId, messageId: null },
         });
         if (attachments.length !== attachmentIds.length) {
@@ -253,7 +260,11 @@ export async function createAndBroadcastMessage(prisma, io, opts) {
         try {
           await tx.group.update({
             where: { id: groupId },
-            data: { updatedAt: new Date(), lastMessage: trimmed.substring(0, 100), lastMessageAt: new Date() },
+            data: {
+              updatedAt: new Date(),
+              lastMessage: trimmed.substring(0, 100),
+              lastMessageAt: new Date(),
+            },
           });
         } catch {
           await tx.group.update({
@@ -266,25 +277,38 @@ export async function createAndBroadcastMessage(prisma, io, opts) {
       return created;
     });
   } catch (e) {
+    // Concurrent insert of the same clientMessageId. Only treat as
+    // idempotent success when the existing row targets the same chat;
+    // otherwise it is a cross-destination conflict. No broadcast/notify.
     if (clientMessageId && (e?.code === 'P2002' || String(e?.message || '').includes('Unique'))) {
       const existing = await prisma.message.findFirst({
         where: { senderId: userId, clientMessageId },
         include: MESSAGE_INCLUDE,
       });
       if (existing) {
-        return {
-          message: serializeMessage(existing),
-          duplicate: true,
-          conversationId: existing.conversationId || null,
-          groupId: existing.groupId || null,
-          peerIds: [],
-        };
+        const sameTarget =
+          (conversationId && existing.conversationId === conversationId) ||
+          (groupId && existing.groupId === groupId);
+        if (sameTarget) {
+          return {
+            message: serializeMessage(existing),
+            duplicate: true,
+            conversationId: existing.conversationId || null,
+            groupId: existing.groupId || null,
+            peerIds: [],
+          };
+        }
+        const conflict = new Error('clientMessageId already used for another conversation');
+        conflict.code = 'CLIENT_MESSAGE_ID_REUSED';
+        conflict.status = 409;
+        throw conflict;
       }
     }
     if (e?.status) throw e;
     throw e;
   }
 
+  // Broadcast + notify only after successful commit of a NEW message
   const safe = serializeMessage(message);
   const payload = conversationId
     ? { message: safe, conversationId }
