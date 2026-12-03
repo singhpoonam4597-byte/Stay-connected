@@ -1,5 +1,6 @@
 import { rateLimit } from './scale.js';
 import { prisma } from './prisma.js';
+import { canUserPerformAction } from './permissionService.js';
 
 function emitToConversation(io, conversationId, userIds, event, payload) {
   try {
@@ -118,6 +119,7 @@ async function recordCallHistory(prismaClient, io, {
 }
 
 export function initOneToOneCallHandler(io, prismaClient = prisma) {
+  const activeCalls = new Map();
   // ringing + media-upgrade are lightweight relays; decline/end also write call history
   const callEvents = [
     'call:invite',
@@ -160,6 +162,19 @@ export function initOneToOneCallHandler(io, prismaClient = prisma) {
           if (!['audio', 'video'].includes(data.mediaType)) {
             return socket.emit('call:error', { callId, message: 'Invalid call type' });
           }
+          const action = data.mediaType === 'video' ? 'videoCalls' : 'voiceCalls';
+          if (!(await canUserPerformAction(prismaClient, { actorId: userId, ownerId: peerId, action }))) {
+            return socket.emit('call:error', { callId, message: 'This user is not accepting this type of call', code: 'CALL_NOT_ALLOWED' });
+          }
+          const current = activeCalls.get(callId);
+          if (current && (current.conversationId !== conversationId || current.callerId !== userId)) {
+            return socket.emit('call:error', { callId, message: 'Call ID is already in use' });
+          }
+          if (!current) {
+            const expiryTimer = setTimeout(() => activeCalls.delete(callId), 2 * 60 * 60 * 1000);
+            expiryTimer.unref?.();
+            activeCalls.set(callId, { conversationId, callerId: userId, calleeId: peerId, mediaType: data.mediaType, accepted: false, expiryTimer });
+          }
           payload.mediaType = data.mediaType;
           // Prefer display name from DB when available
           try {
@@ -172,6 +187,10 @@ export function initOneToOneCallHandler(io, prismaClient = prisma) {
             payload.callerName = socket.username || 'Contact';
           }
         } else if (eventName === 'call:offer' || eventName === 'call:answer') {
+          const call = activeCalls.get(callId);
+          if (!call || call.conversationId !== conversationId || (eventName === 'call:offer' ? call.callerId !== userId : call.calleeId !== userId)) {
+            return socket.emit('call:error', { callId, message: 'Call session is not available to this user' });
+          }
           const expectedType = eventName === 'call:offer' ? 'offer' : 'answer';
           if (
             !data.description ||
@@ -182,7 +201,12 @@ export function initOneToOneCallHandler(io, prismaClient = prisma) {
             return socket.emit('call:error', { callId, message: 'Invalid call description' });
           }
           payload.description = data.description;
+          if (eventName === 'call:answer') call.accepted = true;
         } else if (eventName === 'call:ice') {
+          const call = activeCalls.get(callId);
+          if (!call || call.conversationId !== conversationId || ![call.callerId, call.calleeId].includes(userId)) {
+            return socket.emit('call:error', { callId, message: 'Call session is not available to this user' });
+          }
           if (
             !data.candidate ||
             typeof data.candidate !== 'object' ||
@@ -192,9 +216,32 @@ export function initOneToOneCallHandler(io, prismaClient = prisma) {
           }
           payload.candidate = data.candidate;
         } else if (eventName === 'call:ringing') {
-          // no extra payload; peer only needs acknowledgement that device is ringing
+          const call = activeCalls.get(callId);
+          if (!call || call.conversationId !== conversationId || call.calleeId !== userId) {
+            return socket.emit('call:error', { callId, message: 'Call session is not available to this user' });
+          }
         } else if (eventName === 'call:media-upgrade') {
-          if (data.mediaType === 'video') payload.mediaType = 'video';
+          const call = activeCalls.get(callId);
+          if (!call || call.conversationId !== conversationId || ![call.callerId, call.calleeId].includes(userId) || data.mediaType !== 'video') {
+            return socket.emit('call:error', { callId, message: 'Call media upgrade is not authorized' });
+          }
+          const targetId = userId === call.callerId ? call.calleeId : call.callerId;
+          if (!(await canUserPerformAction(prismaClient, { actorId: userId, ownerId: targetId, action: 'videoCalls' }))) {
+            return socket.emit('call:error', { callId, message: 'This user is not accepting video calls', code: 'CALL_NOT_ALLOWED' });
+          }
+          call.mediaType = 'video';
+          payload.mediaType = 'video';
+        } else if (eventName === 'call:decline' || eventName === 'call:end') {
+          const call = activeCalls.get(callId);
+          if (!call || call.conversationId !== conversationId || ![call.callerId, call.calleeId].includes(userId) || (eventName === 'call:decline' && call.calleeId !== userId)) {
+            return socket.emit('call:error', { callId, message: 'Call session is not available to this user' });
+          }
+          data.mediaType = call.mediaType;
+          data.direction = userId === call.calleeId ? 'in' : 'out';
+        }
+
+        if (eventName !== 'call:invite' && eventName !== 'call:decline' && eventName !== 'call:end' && eventName !== 'call:media-upgrade' && eventName !== 'call:offer' && eventName !== 'call:answer' && eventName !== 'call:ice' && eventName !== 'call:ringing') {
+          return socket.emit('call:error', { callId, message: 'Unsupported call signal' });
         }
 
         io.to(`user:${peerId}`).emit(eventName, payload);
@@ -233,6 +280,9 @@ export function initOneToOneCallHandler(io, prismaClient = prisma) {
             durationMs,
             directionForActor,
           });
+          const call = activeCalls.get(callId);
+          if (call?.expiryTimer) clearTimeout(call.expiryTimer);
+          activeCalls.delete(callId);
         }
       } catch (error) {
         console.error('[one-to-one] call signal:', error?.message || error);

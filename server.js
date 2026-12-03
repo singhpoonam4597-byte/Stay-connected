@@ -27,6 +27,10 @@ import {
 import oneToOneRoutes, { startOneToOneMaintenance } from './oneToOneFeatures.js';
 import { initOneToOneCallHandler } from './callSignals.js';
 import { startOneToOneDataSafety } from './oneToOneDataSafety.js';
+import connectionRoutes from './connections.js';
+import messageRequestRoutes from './messageRequests.js';
+import groupInvitationRoutes from './groupInvitations.js';
+import privacyRoutes from './privacy.js';
 
 dotenv.config();
 
@@ -117,6 +121,10 @@ app.use('/api/conversations', authenticateToken, conversationRoutes);
 app.use('/api/groups', authenticateToken, groupRoutes);
 app.use('/api/upload', authenticateToken, uploadLimiter, uploadRoutes);
 app.use('/api/settings', authenticateToken, settingsRoutes);
+app.use('/api/connections', authenticateToken, connectionRoutes);
+app.use('/api/message-requests', authenticateToken, messageRequestRoutes);
+app.use('/api/group-invitations', authenticateToken, groupInvitationRoutes);
+app.use('/api/privacy', authenticateToken, privacyRoutes);
 app.use('/api/ai', authenticateToken, aiLimiter, aiRoutes);
 app.use('/api/notifications', authenticateToken, notificationRoutes);
 

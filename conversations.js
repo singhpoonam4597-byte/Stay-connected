@@ -1,6 +1,7 @@
 import express from 'express';
 import { prisma } from './prisma.js';
 import { authenticateToken, requireConversationAccess } from './auth.js';
+import { canUserPerformAction } from './permissionService.js';
 
 const router = express.Router();
 
@@ -46,19 +47,16 @@ router.post('/', authenticateToken, async (req, res) => {
     if (!otherUser) {
       return res.status(404).json({ error: 'User not found', code: 'USER_NOT_FOUND' });
     }
-    try {
-      const blocked = await prisma.blockedUser.findFirst({
-        where: {
-          OR: [
-            { blockerId: currentUserId, blockedId: otherUserId },
-            { blockerId: otherUserId, blockedId: currentUserId },
-          ],
-        },
-      });
-      if (blocked) {
-        return res.status(403).json({ error: 'Cannot message this user', code: 'BLOCKED' });
-      }
-    } catch (_) {}
+    const blocked = await prisma.blockedUser.findFirst({
+      where: {
+        OR: [
+          { blockerId: currentUserId, blockedId: otherUserId },
+          { blockerId: otherUserId, blockedId: currentUserId },
+        ],
+      },
+      select: { id: true },
+    });
+    if (blocked) return res.status(403).json({ error: 'Cannot message this user', code: 'BLOCKED' });
     const [u1, u2] =
       currentUserId < otherUserId ? [currentUserId, otherUserId] : [otherUserId, currentUserId];
     let conversation = await prisma.conversation.findFirst({
@@ -69,6 +67,9 @@ router.post('/', authenticateToken, async (req, res) => {
       },
     });
     if (!conversation) {
+      if (!(await canUserPerformAction(prisma, { actorId: currentUserId, ownerId: otherUserId, action: 'messages' }))) {
+        return res.status(403).json({ error: 'This user requires an accepted message request or connection before direct messaging', code: 'MESSAGE_REQUEST_REQUIRED' });
+      }
       conversation = await prisma.conversation.create({
         data: { user1Id: u1, user2Id: u2 },
         include: {

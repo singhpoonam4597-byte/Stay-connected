@@ -3,6 +3,7 @@
  * All HTTP and Socket send paths should go through createAndBroadcastMessage.
  */
 import { notifyNewMessage } from './notifications.js';
+import { canUserPerformAction } from './permissionService.js';
 
 const MESSAGE_INCLUDE = {
   sender: {
@@ -106,32 +107,6 @@ export async function createAndBroadcastMessage(prisma, io, opts) {
     throw err;
   }
 
-  // --- Idempotency short-circuit (no broadcast, no notify) ---
-  if (clientMessageId) {
-    const existing = await prisma.message.findFirst({
-      where: { senderId: userId, clientMessageId },
-      include: MESSAGE_INCLUDE,
-    });
-    if (existing) {
-      const sameTarget =
-        (conversationId && existing.conversationId === conversationId) ||
-        (groupId && existing.groupId === groupId);
-      if (sameTarget) {
-        return {
-          message: serializeMessage(existing),
-          duplicate: true,
-          conversationId: existing.conversationId || null,
-          groupId: existing.groupId || null,
-          peerIds: [],
-        };
-      }
-      const err = new Error('clientMessageId already used for another conversation');
-      err.code = 'CLIENT_MESSAGE_ID_REUSED';
-      err.status = 409;
-      throw err;
-    }
-  }
-
   let conversation = null;
   let group = null;
   let peerIds = [];
@@ -168,6 +143,12 @@ export async function createAndBroadcastMessage(prisma, io, opts) {
       err.status = 403;
       throw err;
     }
+    if (!(await canUserPerformAction(prisma, { actorId: userId, ownerId: otherId, action: 'messages' }))) {
+      const err = new Error('This user requires an accepted message request or connection before direct messaging');
+      err.code = 'MESSAGE_REQUEST_REQUIRED';
+      err.status = 403;
+      throw err;
+    }
   } else {
     group = await prisma.group.findUnique({
       where: { id: groupId },
@@ -186,6 +167,32 @@ export async function createAndBroadcastMessage(prisma, io, opts) {
       throw err;
     }
     peerIds = (group.members || []).map((m) => m.userId).filter(Boolean);
+  }
+
+  // Authorization is verified before returning an idempotent duplicate.
+  if (clientMessageId) {
+    const existing = await prisma.message.findFirst({
+      where: { senderId: userId, clientMessageId },
+      include: MESSAGE_INCLUDE,
+    });
+    if (existing) {
+      const sameTarget =
+        (conversationId && existing.conversationId === conversationId) ||
+        (groupId && existing.groupId === groupId);
+      if (sameTarget) {
+        return {
+          message: serializeMessage(existing),
+          duplicate: true,
+          conversationId: existing.conversationId || null,
+          groupId: existing.groupId || null,
+          peerIds: [],
+        };
+      }
+      const err = new Error('clientMessageId already used for another conversation');
+      err.code = 'CLIENT_MESSAGE_ID_REUSED';
+      err.status = 409;
+      throw err;
+    }
   }
 
   if (replyToId) {

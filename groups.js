@@ -1,8 +1,17 @@
 import express from 'express';
 import { prisma } from './prisma.js';
 import { authenticateToken } from './jwt.js';
+import { canUserPerformAction } from './permissionService.js';
 
 const router = express.Router();
+
+function evictFromGroup(io, groupId, userIds) {
+  const removed = new Set(userIds);
+  for (const userId of removed) io?.to(`user:${userId}`).emit('group:member-removed', { groupId });
+  for (const connectedSocket of io?.sockets?.sockets?.values?.() || []) {
+    if (removed.has(connectedSocket.userId)) connectedSocket.leave(`group:${groupId}`);
+  }
+}
 
 const requireGroupMembership = async (req, res, next) => {
   try {
@@ -88,41 +97,34 @@ router.post('/', authenticateToken, async (req, res) => {
       });
     }
 
-    const group = await prisma.group.create({
-      data: {
-        name: String(name).trim(),
-        description: description ? String(description).trim() : null,
-        createdById: userId,
-        isPublic,
-        members: {
-          create: [
-            { userId, role: 'owner' },
-            ...memberIds.map((id) => ({ userId: id, role: 'member' })),
-          ],
+    const eligibleInvitees = [];
+    for (const id of memberIds) {
+      if (await canUserPerformAction(prisma, { actorId: userId, ownerId: id, action: 'groupInvitations' })) eligibleInvitees.push(id);
+    }
+    if (!eligibleInvitees.length) return res.status(403).json({ error: 'None of the selected users can receive a group invitation', code: 'INVITATION_NOT_ALLOWED' });
+
+    const group = await prisma.$transaction(async (tx) => {
+      const created = await tx.group.create({
+        data: {
+          name: String(name).trim(),
+          description: description ? String(description).trim() : null,
+          createdById: userId,
+          isPublic,
+          members: { create: [{ userId, role: 'owner' }] },
         },
-      },
-      include: {
-        members: {
-          include: {
-            user: {
-              select: {
-                id: true,
-                username: true,
-                displayName: true,
-                avatar: true,
-                avatarColor: true,
-                isOnline: true,
-              },
-            },
-          },
+        include: {
+          members: { include: { user: { select: { id: true, username: true, displayName: true, avatar: true, avatarColor: true, isOnline: true } } } },
+          createdBy: { select: { id: true, username: true, displayName: true, avatar: true } },
+          _count: { select: { messages: true, members: true } },
         },
-        createdBy: {
-          select: { id: true, username: true, displayName: true, avatar: true },
-        },
-        _count: { select: { messages: true, members: true } },
-      },
+      });
+      await tx.groupInvitation.createMany({
+        data: eligibleInvitees.map((inviteeId) => ({ groupId: created.id, inviterId: userId, inviteeId, expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) })),
+        skipDuplicates: true,
+      });
+      return created;
     });
-    res.status(201).json({ success: true, data: { group } });
+    res.status(201).json({ success: true, data: { group, invitationsSent: eligibleInvitees.length } });
   } catch (error) {
     console.error('Create group error:', error);
     res.status(500).json({
@@ -250,9 +252,9 @@ router.delete('/:groupId', authenticateToken, requireGroupAdmin, async (req, res
     if (group.createdById !== userId) {
       return res.status(403).json({ error: 'Only the group creator can delete the group', code: 'NOT_AUTHORIZED' });
     }
-    await prisma.message.deleteMany({ where: { groupId } });
-    await prisma.groupMember.deleteMany({ where: { groupId } });
+    const members = await prisma.groupMember.findMany({ where: { groupId }, select: { userId: true } });
     await prisma.group.delete({ where: { id: groupId } });
+    evictFromGroup(req.app.get('io'), groupId, members.map((member) => member.userId));
     res.status(200).json({ success: true, message: 'Group deleted' });
   } catch (error) {
     console.error('Delete group error:', error);
@@ -265,7 +267,6 @@ router.post('/:groupId/members', authenticateToken, requireGroupAdmin, async (re
     const { groupId } = req.params;
     const body = req.body || {};
     const newMemberId = body.userId || body.memberId || body.id;
-    const role = body.role || 'member';
     if (!newMemberId) {
       return res.status(400).json({ error: 'User ID is required', code: 'MISSING_USER_ID' });
     }
@@ -277,17 +278,19 @@ router.post('/:groupId/members', authenticateToken, requireGroupAdmin, async (re
     if (existingMember) {
       return res.status(409).json({ error: 'User is already a member of this group', code: 'ALREADY_MEMBER' });
     }
-    const member = await prisma.groupMember.create({
-      data: {
-        groupId,
-        userId: newMemberId,
-        role: ['member', 'admin', 'owner'].includes(role) ? role : 'member',
-      },
-      include: {
-        user: { select: { id: true, username: true, displayName: true, avatar: true } },
-      },
-    });
-    res.status(201).json({ success: true, data: { member } });
+    const inviterId = req.user?.id || req.userId;
+    if (!(await canUserPerformAction(prisma, { actorId: inviterId, ownerId: newMemberId, action: 'groupInvitations' }))) {
+      return res.status(403).json({ error: 'This user is not accepting group invitations from you', code: 'INVITATION_NOT_ALLOWED' });
+    }
+    const existingInvitation = await prisma.groupInvitation.findUnique({ where: { groupId_inviteeId: { groupId, inviteeId: newMemberId } } });
+    if (existingInvitation?.status === 'pending' && (!existingInvitation.expiresAt || existingInvitation.expiresAt > new Date())) {
+      return res.status(409).json({ error: 'An invitation is already pending', code: 'INVITATION_PENDING' });
+    }
+    const invitationData = { inviterId, status: 'pending', expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000), respondedAt: null };
+    const invitation = existingInvitation
+      ? await prisma.groupInvitation.update({ where: { id: existingInvitation.id }, data: invitationData })
+      : await prisma.groupInvitation.create({ data: { groupId, inviteeId: newMemberId, ...invitationData } });
+    res.status(202).json({ success: true, data: { invitation, pendingAcceptance: true } });
   } catch (error) {
     console.error('Add member error:', error);
     res.status(500).json({ error: 'Failed to add member', code: 'ADD_ERROR' });
@@ -298,13 +301,17 @@ router.patch('/:groupId/members/:memberId', authenticateToken, requireGroupAdmin
   try {
     const { groupId, memberId } = req.params;
     const { role } = req.body;
-    if (!['member', 'admin', 'owner'].includes(role)) {
+    const actorId = req.user?.id || req.userId;
+    if (!['member', 'admin'].includes(role)) {
       return res.status(400).json({ error: 'Invalid role', code: 'INVALID_ROLE' });
     }
+    const group = await prisma.group.findUnique({ where: { id: groupId }, select: { createdById: true } });
+    if (!group || group.createdById !== actorId) return res.status(403).json({ error: 'Only the group creator may change member roles', code: 'NOT_AUTHORIZED' });
     const member = await prisma.groupMember.findFirst({ where: { id: memberId, groupId } });
     if (!member) {
       return res.status(404).json({ error: 'Member not found', code: 'NOT_FOUND' });
     }
+    if (member.userId === group.createdById) return res.status(400).json({ error: 'The creator retains the owner role', code: 'OWNER_ROLE_REQUIRED' });
     const updatedMember = await prisma.groupMember.update({
       where: { id: memberId },
       data: { role },
@@ -326,7 +333,14 @@ router.delete('/:groupId/members/:memberId', authenticateToken, requireGroupAdmi
     if (!member) {
       return res.status(404).json({ error: 'Member not found', code: 'NOT_FOUND' });
     }
+    const actorId = req.user?.id || req.userId;
+    const group = await prisma.group.findUnique({ where: { id: groupId }, select: { createdById: true } });
+    const actor = await prisma.groupMember.findFirst({ where: { groupId, userId: actorId }, select: { role: true } });
+    if (member.userId === group?.createdById || (member.role === 'admin' && group?.createdById !== actorId) || (actor?.role !== 'owner' && member.role !== 'member')) {
+      return res.status(403).json({ error: 'You cannot remove this member', code: 'NOT_AUTHORIZED' });
+    }
     await prisma.groupMember.delete({ where: { id: memberId } });
+    evictFromGroup(req.app.get('io'), groupId, [member.userId]);
     res.status(200).json({ success: true, message: 'Member removed from group' });
   } catch (error) {
     console.error('Remove member error:', error);
@@ -422,6 +436,7 @@ router.post('/:groupId/leave', authenticateToken, async (req, res) => {
       });
     }
     await prisma.groupMember.delete({ where: { id: member.id } });
+    evictFromGroup(req.app.get('io'), groupId, [userId]);
     res.status(200).json({ success: true, message: 'You have left the group' });
   } catch (error) {
     console.error('Leave group error:', error);

@@ -1,5 +1,6 @@
 import express from 'express';
 import { prisma } from './prisma.js';
+import { areConnected, canSeePresence, canUserPerformAction } from './permissionService.js';
 
 const router = express.Router();
 
@@ -40,7 +41,7 @@ async function getBlockedRelatedIds(currentUserId) {
 
 const publicUserSelect = {
   id: true, username: true, displayName: true, avatar: true, avatarColor: true,
-  bio: true, isVerified: true, isOnline: true, lastSeen: true,
+  bio: true, isVerified: true, isOnline: true, lastSeen: true, isPrivate: true,
 };
 
 router.get('/search', async (req, res) => {
@@ -86,7 +87,38 @@ router.get('/search', async (req, res) => {
       take: maxLimit,
       orderBy: [{ isVerified: 'desc' }, { lastSeen: 'desc' }],
     });
-    res.status(200).json({ success: true, data: { users, count: users.length, query: searchTerm } });
+    const visibleUsers = [];
+    for (const candidate of users) {
+      if (!(await canUserPerformAction(prisma, { actorId: currentUserId, ownerId: candidate.id, action: 'usernameDiscovery' }))) continue;
+      const profileVisible = await canUserPerformAction(prisma, { actorId: currentUserId, ownerId: candidate.id, action: 'profile' });
+      const connected = await areConnected(prisma, currentUserId, candidate.id);
+      let explicitProfileAllow = false;
+      if (candidate.isPrivate && !connected) {
+        const exception = await prisma.privacyException.findUnique({ where: { ownerId_subjectUserId_category: { ownerId: candidate.id, subjectUserId: currentUserId, category: 'profile' } }, select: { effect: true } });
+        explicitProfileAllow = exception?.effect === 'allow';
+      }
+      if (candidate.isPrivate && !connected && !explicitProfileAllow) {
+        visibleUsers.push({ id: candidate.id, username: candidate.username, isPrivate: true });
+        continue;
+      }
+      const result = { ...candidate };
+      if (!profileVisible) {
+        result.displayName = null;
+        result.avatar = null;
+        result.avatarColor = null;
+        result.bio = null;
+      }
+      if (!(await canUserPerformAction(prisma, { actorId: currentUserId, ownerId: candidate.id, action: 'profilePhoto' }))) result.avatar = null;
+      if (!(await canUserPerformAction(prisma, { actorId: currentUserId, ownerId: candidate.id, action: 'bio' }))) result.bio = null;
+      const [canSeeOnline, canSeeLastSeen] = await Promise.all([
+        canSeePresence(prisma, { viewerId: currentUserId, ownerId: candidate.id, field: 'onlineStatus' }),
+        canSeePresence(prisma, { viewerId: currentUserId, ownerId: candidate.id, field: 'lastSeen' }),
+      ]);
+      if (!canSeeOnline) result.isOnline = false;
+      if (!canSeeLastSeen) result.lastSeen = null;
+      visibleUsers.push(result);
+    }
+    res.status(200).json({ success: true, data: { users: visibleUsers, count: visibleUsers.length, query: searchTerm } });
   } catch (error) {
     console.error('Search users error:', error);
     res.status(500).json({ error: 'Failed to search users', code: 'SEARCH_ERROR' });
@@ -153,7 +185,10 @@ router.patch('/me/profile', async (req, res) => {
       }
       updateData.bio = bio;
     }
-    if (isPrivate !== undefined) updateData.isPrivate = !!isPrivate;
+    if (isPrivate !== undefined) {
+      if (typeof isPrivate !== 'boolean') return res.status(400).json({ error: 'isPrivate must be a boolean' });
+      updateData.isPrivate = isPrivate;
+    }
     if (avatar !== undefined) {
       if (avatar === null || avatar === '') updateData.avatar = null;
       else if (typeof avatar === 'string' && avatar.length < 2000) updateData.avatar = avatar;
@@ -210,15 +245,24 @@ router.get('/:userId', checkNotBlocked, async (req, res) => {
     });
     if (!user) return res.status(404).json({ error: 'User not found', code: 'USER_NOT_FOUND' });
     if (userId !== currentUserId) {
+      const canSeeProfile = await canUserPerformAction(prisma, { actorId: currentUserId, ownerId: userId, action: 'profile' });
+      const connected = await areConnected(prisma, currentUserId, userId);
+      let explicitProfileAllow = false;
       try {
-        const s = await prisma.userSettings.findUnique({
-          where: { userId },
-          select: { showOnlineStatus: true },
-        });
-        if (s && s.showOnlineStatus === false) {
-          user = { ...user, isOnline: false, lastSeen: null };
-        }
+        const exception = await prisma.privacyException.findUnique({ where: { ownerId_subjectUserId_category: { ownerId: userId, subjectUserId: currentUserId, category: 'profile' } }, select: { effect: true } });
+        explicitProfileAllow = exception?.effect === 'allow';
       } catch (_) {}
+      if (!canSeeProfile || (user.isPrivate && !connected && !explicitProfileAllow)) {
+        return res.status(403).json({ error: 'This profile is private', code: 'PROFILE_PRIVATE' });
+      }
+      if (!(await canUserPerformAction(prisma, { actorId: currentUserId, ownerId: userId, action: 'profilePhoto' }))) user.avatar = null;
+      if (!(await canUserPerformAction(prisma, { actorId: currentUserId, ownerId: userId, action: 'bio' }))) user.bio = null;
+      const [canSeeOnline, canSeeLastSeen] = await Promise.all([
+        canSeePresence(prisma, { viewerId: currentUserId, ownerId: userId, field: 'onlineStatus' }),
+        canSeePresence(prisma, { viewerId: currentUserId, ownerId: userId, field: 'lastSeen' }),
+      ]);
+      if (!canSeeOnline) user.isOnline = false;
+      if (!canSeeLastSeen) user.lastSeen = null;
     }
     res.status(200).json({
       success: true,

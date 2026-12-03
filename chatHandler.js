@@ -1,5 +1,6 @@
 import { rateLimit } from './scale.js';
 import { createAndBroadcastMessage } from './messageService.js';
+import { authorizeMessageAccess } from './permissionService.js';
 
 export const initChatHandler = (io, prismaClient) => {
   io.on('connection', (socket) => {
@@ -90,7 +91,7 @@ export const initChatHandler = (io, prismaClient) => {
       try {
         const { messageId, content } = data;
 
-        if (!content || content.trim().length === 0) {
+        if (typeof content !== 'string' || content.trim().length === 0 || content.length > 5000) {
           socket.emit('error', { message: 'Message content is required' });
           return;
         }
@@ -101,6 +102,10 @@ export const initChatHandler = (io, prismaClient) => {
 
         if (!message || message.isDeleted) {
           socket.emit('error', { message: 'Message not found' });
+          return;
+        }
+        if (!(await authorizeMessageAccess(prismaClient, message, userId))) {
+          socket.emit('error', { message: 'You do not have access to this message', code: 'NO_ACCESS' });
           return;
         }
         if (message.senderId !== userId) {
@@ -143,8 +148,12 @@ export const initChatHandler = (io, prismaClient) => {
           where: { id: messageId },
         });
 
-        if (!message) {
+        if (!message || message.isDeleted) {
           socket.emit('error', { message: 'Message not found' });
+          return;
+        }
+        if (!(await authorizeMessageAccess(prismaClient, message, userId))) {
+          socket.emit('error', { message: 'You do not have access to this message', code: 'NO_ACCESS' });
           return;
         }
         if (message.senderId !== userId) {

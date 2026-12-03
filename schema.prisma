@@ -43,6 +43,14 @@ model User {
   starredMessages       StarredMessage[]
   scheduledMessages     ScheduledMessage[] @relation("ScheduledSender")
   locationShares        LiveLocationShare[] @relation("LocationSender")
+  sentMessageRequests   MessageRequest[] @relation("MessageRequestSender")
+  receivedMessageRequests MessageRequest[] @relation("MessageRequestRecipient")
+  sentGroupInvitations  GroupInvitation[] @relation("GroupInvitationSender")
+  receivedGroupInvitations GroupInvitation[] @relation("GroupInvitationRecipient")
+  privacyExceptions     PrivacyException[] @relation("PrivacyExceptionOwner")
+  privacyExceptionSubjects PrivacyException[] @relation("PrivacyExceptionSubject")
+  restrictionsCreated   RestrictedUser[] @relation("RestrictionOwner")
+  restrictionsReceived RestrictedUser[] @relation("RestrictionSubject")
 
   @@index([email])
   @@index([username])
@@ -103,6 +111,7 @@ model Group {
   createdById   String        @db.Text
   createdBy     User          @relation("GroupCreator", fields: [createdById], references: [id], onDelete: Cascade)
   members       GroupMember[]
+  invitations   GroupInvitation[]
   messages      Message[]     @relation("GroupMessages")
   lastMessage   String?       @db.Text
   lastMessageAt DateTime?
@@ -243,6 +252,18 @@ model UserSettings {
   showOnlineStatus     Boolean  @default(true)
   showReadReceipts     Boolean  @default(true)
   allowUnknownMessages Boolean  @default(false)
+  whoCanMessage String @default("connections") @db.VarChar(20)
+  whoCanSendConnectionRequests String @default("everyone") @db.VarChar(20)
+  whoCanInviteToGroups String @default("everyone") @db.VarChar(20)
+  whoCanVoiceCall String @default("everyone") @db.VarChar(20)
+  whoCanVideoCall String @default("everyone") @db.VarChar(20)
+  whoCanSeeProfile String @default("everyone") @db.VarChar(20)
+  whoCanSeeProfilePhoto String @default("everyone") @db.VarChar(20)
+  whoCanSeeBio String @default("everyone") @db.VarChar(20)
+  whoCanSeeOnlineStatus String @default("everyone") @db.VarChar(20)
+  whoCanSeeLastSeen String @default("everyone") @db.VarChar(20)
+  usernameDiscovery String @default("everyone") @db.VarChar(20)
+  showTypingIndicators Boolean @default(true)
   blockList            String[] @default([])
   muteList             String[] @default([])
   updatedAt            DateTime @updatedAt
@@ -349,4 +370,70 @@ model LiveLocationShare {
 
   @@index([conversationId, expiresAt])
   @@index([senderId, stoppedAt])
+}
+
+model MessageRequest {
+  id          String   @id @default(cuid())
+  senderId    String   @db.Text
+  sender      User     @relation("MessageRequestSender", fields: [senderId], references: [id], onDelete: Cascade)
+  recipientId String   @db.Text
+  recipient   User     @relation("MessageRequestRecipient", fields: [recipientId], references: [id], onDelete: Cascade)
+  initialMessage String? @db.Text
+  status      String   @default("pending") @db.VarChar(20)
+  respondedAt DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([senderId, recipientId])
+  @@index([recipientId, status, createdAt])
+  @@index([senderId, status, createdAt])
+}
+
+model GroupInvitation {
+  id          String   @id @default(cuid())
+  groupId     String   @db.Text
+  group       Group    @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  inviterId   String   @db.Text
+  inviter     User     @relation("GroupInvitationSender", fields: [inviterId], references: [id], onDelete: Cascade)
+  inviteeId   String   @db.Text
+  invitee     User     @relation("GroupInvitationRecipient", fields: [inviteeId], references: [id], onDelete: Cascade)
+  status      String   @default("pending") @db.VarChar(20)
+  expiresAt   DateTime?
+  respondedAt DateTime?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([groupId, inviteeId])
+  @@index([inviteeId, status, createdAt])
+  @@index([inviterId, status, createdAt])
+  @@index([status, expiresAt])
+}
+
+model PrivacyException {
+  id            String   @id @default(cuid())
+  ownerId       String   @db.Text
+  owner         User     @relation("PrivacyExceptionOwner", fields: [ownerId], references: [id], onDelete: Cascade)
+  subjectUserId String   @db.Text
+  subject       User     @relation("PrivacyExceptionSubject", fields: [subjectUserId], references: [id], onDelete: Cascade)
+  category      String   @db.VarChar(32)
+  effect        String   @db.VarChar(8)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([ownerId, subjectUserId, category])
+  @@index([ownerId, category])
+  @@index([subjectUserId])
+}
+
+model RestrictedUser {
+  id           String   @id @default(cuid())
+  restrictorId String   @db.Text
+  restrictor   User     @relation("RestrictionOwner", fields: [restrictorId], references: [id], onDelete: Cascade)
+  restrictedId String   @db.Text
+  restricted   User     @relation("RestrictionSubject", fields: [restrictedId], references: [id], onDelete: Cascade)
+  createdAt    DateTime @default(now())
+
+  @@unique([restrictorId, restrictedId])
+  @@index([restrictorId])
+  @@index([restrictedId])
 }
