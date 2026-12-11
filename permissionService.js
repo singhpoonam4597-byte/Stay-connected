@@ -32,6 +32,21 @@ export async function areConnected(prisma, firstUserId, secondUserId) {
   return Boolean(row);
 }
 
+async function hasAcceptedMessageRequest(prisma, firstUserId, secondUserId) {
+  if (typeof prisma.messageRequest?.findFirst !== 'function') return false;
+  const request = await prisma.messageRequest.findFirst({
+    where: {
+      status: 'accepted',
+      OR: [
+        { senderId: firstUserId, recipientId: secondUserId },
+        { senderId: secondUserId, recipientId: firstUserId },
+      ],
+    },
+    select: { id: true },
+  });
+  return Boolean(request);
+}
+
 /**
  * Restriction semantics: a user who is restricted by the resource owner cannot
  * start messages, calls, group invitations, connection requests, or see that
@@ -51,7 +66,7 @@ export async function canUserPerformAction(prisma, { actorId, ownerId, action })
   }
 
   try {
-    const [blocked, restricted, connected, settings, exceptions] = await Promise.all([
+    const [blocked, restricted, connected, settings, exceptions, acceptedMessageRequest] = await Promise.all([
       prisma.blockedUser.findFirst({
         where: { OR: [{ blockerId: actorId, blockedId: ownerId }, { blockerId: ownerId, blockedId: actorId }] },
         select: { id: true },
@@ -66,17 +81,20 @@ export async function canUserPerformAction(prisma, { actorId, ownerId, action })
         where: { ownerId, subjectUserId: actorId, category: action },
         select: { effect: true },
       }),
+      action === 'messages' ? hasAcceptedMessageRequest(prisma, actorId, ownerId) : Promise.resolve(false),
     ]);
 
     if (blocked) return false;
     if (restricted && ['messages', 'connectionRequests', 'groupInvitations', 'voiceCalls', 'videoCalls', 'onlineStatus', 'lastSeen', 'typingIndicators'].includes(action)) return false;
     if (['onlineStatus', 'lastSeen'].includes(action) && settings?.showOnlineStatus === false) return false;
-    if (action === 'messages' && settings?.whoCanMessage === undefined && settings?.allowUnknownMessages === false && !connected) return false;
-
     // A deny exception takes precedence over an allow exception. Blocking is
     // checked first and cannot be overridden by either exception.
     if (exceptions.some((entry) => entry.effect === 'deny')) return false;
     if (exceptions.some((entry) => entry.effect === 'allow')) return true;
+    // Acceptance is explicit, per-person consent for an ongoing conversation.
+    // It is only consulted after block/restriction/deny checks and does not grant
+    // permissions for calls, invitations, or other actions.
+    if (action === 'messages' && acceptedMessageRequest) return true;
 
     const field = SETTING_BY_ACTION[action];
     if (action === 'typingIndicators') return settings?.showTypingIndicators !== false;

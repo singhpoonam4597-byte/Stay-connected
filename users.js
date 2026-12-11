@@ -1,6 +1,6 @@
 import express from 'express';
 import { prisma } from './prisma.js';
-import { areConnected, canSeePresence, canUserPerformAction } from './permissionService.js';
+import { normalizeSearchTerm, publicUserSelect, searchUsers } from './userSearch.js';
 
 const router = express.Router();
 
@@ -26,99 +26,16 @@ async function checkNotBlocked(req, res, next) {
   }
 }
 
-async function getBlockedRelatedIds(currentUserId) {
-  const rows = await prisma.blockedUser.findMany({
-    where: { OR: [{ blockerId: currentUserId }, { blockedId: currentUserId }] },
-    select: { blockerId: true, blockedId: true },
-  });
-  const ids = new Set();
-  for (const r of rows) {
-    if (r.blockerId !== currentUserId) ids.add(r.blockerId);
-    if (r.blockedId !== currentUserId) ids.add(r.blockedId);
-  }
-  return [...ids];
-}
-
-const publicUserSelect = {
-  id: true, username: true, displayName: true, avatar: true, avatarColor: true,
-  bio: true, isVerified: true, isOnline: true, lastSeen: true, isPrivate: true,
-};
-
 router.get('/search', async (req, res) => {
   try {
     const { q, limit = 20 } = req.query;
     const currentUserId = req.user?.id || req.userId;
-    if (!q || q.trim().length === 0) {
+    const searchTerm = normalizeSearchTerm(q);
+    if (!searchTerm) {
       return res.status(400).json({ error: 'Search query is required', code: 'MISSING_QUERY' });
     }
-    const searchTerm = String(q).trim();
-    const maxLimit = Math.min(parseInt(limit) || 20, 100);
-    const excludedIds = await getBlockedRelatedIds(currentUserId);
-    // Privacy: public users fuzzy-match; private users exact username only
-    const users = await prisma.user.findMany({
-      where: {
-        AND: [
-          { id: { not: currentUserId } },
-          ...(excludedIds.length ? [{ id: { notIn: excludedIds } }] : []),
-          {
-            OR: [
-              {
-                AND: [
-                  { isPrivate: false },
-                  {
-                    OR: [
-                      { username: { contains: searchTerm, mode: 'insensitive' } },
-                      { displayName: { contains: searchTerm, mode: 'insensitive' } },
-                    ],
-                  },
-                ],
-              },
-              {
-                AND: [
-                  { isPrivate: true },
-                  { username: { equals: searchTerm, mode: 'insensitive' } },
-                ],
-              },
-            ],
-          },
-        ],
-      },
-      select: publicUserSelect,
-      take: maxLimit,
-      orderBy: [{ isVerified: 'desc' }, { lastSeen: 'desc' }],
-    });
-    const visibleUsers = [];
-    for (const candidate of users) {
-      if (!(await canUserPerformAction(prisma, { actorId: currentUserId, ownerId: candidate.id, action: 'usernameDiscovery' }))) continue;
-      const profileVisible = await canUserPerformAction(prisma, { actorId: currentUserId, ownerId: candidate.id, action: 'profile' });
-      const connected = await areConnected(prisma, currentUserId, candidate.id);
-      let explicitProfileAllow = false;
-      if (candidate.isPrivate && !connected) {
-        const exception = await prisma.privacyException.findUnique({ where: { ownerId_subjectUserId_category: { ownerId: candidate.id, subjectUserId: currentUserId, category: 'profile' } }, select: { effect: true } });
-        explicitProfileAllow = exception?.effect === 'allow';
-      }
-      if (candidate.isPrivate && !connected && !explicitProfileAllow) {
-        visibleUsers.push({ id: candidate.id, username: candidate.username, isPrivate: true });
-        continue;
-      }
-      const result = { ...candidate };
-      if (!profileVisible) {
-        result.displayName = null;
-        result.avatar = null;
-        result.avatarColor = null;
-        result.bio = null;
-      }
-      if (!(await canUserPerformAction(prisma, { actorId: currentUserId, ownerId: candidate.id, action: 'profilePhoto' }))) result.avatar = null;
-      if (!(await canUserPerformAction(prisma, { actorId: currentUserId, ownerId: candidate.id, action: 'bio' }))) result.bio = null;
-      const [canSeeOnline, canSeeLastSeen] = await Promise.all([
-        canSeePresence(prisma, { viewerId: currentUserId, ownerId: candidate.id, field: 'onlineStatus' }),
-        canSeePresence(prisma, { viewerId: currentUserId, ownerId: candidate.id, field: 'lastSeen' }),
-      ]);
-      if (!canSeeOnline) result.isOnline = false;
-      if (!canSeeLastSeen) result.lastSeen = null;
-      visibleUsers.push(result);
-    }
-    res.status(200).json({ success: true, data: { users: visibleUsers, count: visibleUsers.length, query: searchTerm } });
+    const visibleUsers = await searchUsers(prisma, currentUserId, searchTerm, limit, 100);
+    res.status(200).json({ success: true, data: { users: visibleUsers, people: visibleUsers, count: visibleUsers.length, query: searchTerm } });
   } catch (error) {
     console.error('Search users error:', error);
     res.status(500).json({ error: 'Failed to search users', code: 'SEARCH_ERROR' });

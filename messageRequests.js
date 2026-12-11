@@ -55,7 +55,7 @@ router.post('/', async (req, res) => {
     let request;
     try {
       request = existing
-        ? await prisma.messageRequest.update({ where: { id: existing.id }, data: { status: 'pending', initialMessage: message, respondedAt: null }, include: requestInclude })
+        ? await prisma.messageRequest.update({ where: { id: existing.id }, data: { status: 'pending', initialMessage: message, respondedAt: null, createdAt: new Date() }, include: requestInclude })
         : await prisma.messageRequest.create({ data: { senderId, recipientId: recipient.id, initialMessage: message }, include: requestInclude });
     } catch (error) {
       if (error?.code === 'P2002') return res.status(409).json({ error: 'A message request already exists', code: 'REQUEST_PENDING' });

@@ -49,6 +49,20 @@ test('Socket.IO denies unauthorized conversation and group room joins', async ()
   assert.equal(socket.outgoing.filter((entry) => entry.event === 'error').length, 2);
 });
 
+test('Socket.IO denies a conversation-room join after either participant blocks the other', async () => {
+  const io = new FakeIo();
+  const socket = new FakeSocket('alice');
+  const prisma = {
+    ...quietPrisma,
+    blockedUser: { findFirst: async () => ({ id: 'block-id' }) },
+  };
+  initChatHandler(io, prisma);
+  io.connect(socket);
+  await socket.fire('join:conversation', 'c1');
+  assert.equal(socket.rooms.has('conversation:c1'), false);
+  assert.ok(socket.outgoing.some((entry) => entry.event === 'error' && entry.payload.code === 'USER_BLOCKED'));
+});
+
 test('Socket.IO message edits verify membership before exposing or mutating a message', async () => {
   const io = new FakeIo();
   const socket = new FakeSocket('mallory');

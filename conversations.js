@@ -339,13 +339,17 @@ router.post('/:conversationId/read', authenticateToken, requireConversationAcces
     await prisma.conversation.update({ where: { id: conversationId }, data });
 
     try {
+      const otherId = conv.user1Id === currentUserId ? conv.user2Id : conv.user1Id;
+      const blocked = await prisma.blockedUser.findFirst({
+        where: { OR: [{ blockerId: currentUserId, blockedId: otherId }, { blockerId: otherId, blockedId: currentUserId }] },
+        select: { id: true },
+      });
       const settings = await prisma.userSettings.findUnique({
         where: { userId: currentUserId },
         select: { showReadReceipts: true },
       });
-      const allowReceipts = !settings || settings.showReadReceipts !== false;
+      const allowReceipts = !blocked && (!settings || settings.showReadReceipts !== false);
       if (allowReceipts) {
-        const otherId = conv.user1Id === currentUserId ? conv.user2Id : conv.user1Id;
         const io = req.app?.get?.('io');
         if (io && otherId) {
           io.to(`user:${otherId}`).emit('conversation:read', {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { canCreateMessageRequest, canUserPerformAction } from '../permissionService.js';
 import { validateSettingsPayload } from '../settings.js';
 
-function mockPrisma({ blocked = null, restricted = null, connected = false, settings = {}, exceptions = [], exception = null } = {}) {
+function mockPrisma({ blocked = null, restricted = null, connected = false, settings = {}, exceptions = [], exception = null, acceptedMessageRequest = false } = {}) {
   return {
     blockedUser: { findFirst: async () => blocked },
     restrictedUser: { findFirst: async () => restricted },
@@ -13,6 +13,7 @@ function mockPrisma({ blocked = null, restricted = null, connected = false, sett
       findMany: async () => exceptions,
       findUnique: async () => exception,
     },
+    messageRequest: { findFirst: async () => acceptedMessageRequest ? { id: 'accepted-request' } : null },
   };
 }
 
@@ -69,6 +70,22 @@ test('connection-only audience allows a first-contact request but not direct mes
   assert.equal(await canCreateMessageRequest(prisma, { senderId: 'a', recipientId: 'b' }), true);
 });
 
+test('accepting a message request enables continued messaging for that pair', async () => {
+  const accepted = mockPrisma({ settings: { whoCanMessage: 'connections' }, acceptedMessageRequest: true });
+  const blocked = mockPrisma({ blocked: { id: 'block' }, settings: { whoCanMessage: 'connections' }, acceptedMessageRequest: true });
+  const denied = mockPrisma({ settings: { whoCanMessage: 'connections' }, exceptions: [{ effect: 'deny' }], acceptedMessageRequest: true });
+  assert.equal(await canUserPerformAction(accepted, { actorId: 'a', ownerId: 'b', action: 'messages' }), true);
+  assert.equal(await canUserPerformAction(blocked, { actorId: 'a', ownerId: 'b', action: 'messages' }), false);
+  assert.equal(await canUserPerformAction(denied, { actorId: 'a', ownerId: 'b', action: 'messages' }), false);
+});
+
+test('accepted message requests work with legacy settings that lack whoCanMessage', async () => {
+  const accepted = mockPrisma({ settings: { allowUnknownMessages: false }, acceptedMessageRequest: true });
+  const stillDeniedWhenBlocked = mockPrisma({ blocked: { id: 'block' }, settings: { allowUnknownMessages: false }, acceptedMessageRequest: true });
+  assert.equal(await canUserPerformAction(accepted, { actorId: 'a', ownerId: 'b', action: 'messages' }), true);
+  assert.equal(await canUserPerformAction(stillDeniedWhenBlocked, { actorId: 'a', ownerId: 'b', action: 'messages' }), false);
+});
+
 test('custom message-request policy requires an explicit allow exception', async () => {
   const denied = mockPrisma({ settings: { whoCanMessage: 'custom' } });
   const allowed = mockPrisma({ settings: { whoCanMessage: 'custom' }, exception: { effect: 'allow' } });
@@ -80,6 +97,8 @@ test('settings validation rejects invalid privacy audiences and maps legacy togg
   assert.equal(validateSettingsPayload({ whoCanMessage: 'contacts' }).error.code, 'INVALID_PRIVACY_AUDIENCE');
   assert.deepEqual(validateSettingsPayload({ whoCanMessage: 'everyone' }).updateData, { whoCanMessage: 'everyone' });
   assert.deepEqual(validateSettingsPayload({ allowUnknownMessages: false }).updateData, { allowUnknownMessages: false, whoCanMessage: 'connections' });
+  assert.deepEqual(validateSettingsPayload({ whoCanSeeOnlineStatus: 'nobody', showOnlineStatus: true }).updateData, { whoCanSeeOnlineStatus: 'nobody', showOnlineStatus: false });
+  assert.deepEqual(validateSettingsPayload({ whoCanSeeOnlineStatus: 'connections', showOnlineStatus: false }).updateData, { whoCanSeeOnlineStatus: 'connections', showOnlineStatus: true });
   assert.deepEqual(validateSettingsPayload({ showTypingIndicators: false }).updateData, { showTypingIndicators: false });
   assert.equal(validateSettingsPayload({}).error.code, 'EMPTY_UPDATE');
 });

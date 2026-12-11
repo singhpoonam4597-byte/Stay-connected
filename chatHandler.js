@@ -25,6 +25,16 @@ export const initChatHandler = (io, prismaClient) => {
           return;
         }
 
+        const otherUserId = conversation.user1Id === userId ? conversation.user2Id : conversation.user1Id;
+        const blocked = await prismaClient.blockedUser.findFirst({
+          where: { OR: [{ blockerId: userId, blockedId: otherUserId }, { blockerId: otherUserId, blockedId: userId }] },
+          select: { id: true },
+        });
+        if (blocked) {
+          socket.emit('error', { message: 'You cannot access this conversation while blocked', code: 'USER_BLOCKED' });
+          return;
+        }
+
         socket.join(`conversation:${conversationId}`);
         socket.emit('joined:conversation', {
           conversationId,

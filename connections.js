@@ -61,9 +61,17 @@ router.post('/requests', async (req, res) => {
       return res.status(403).json({ error: 'This user is not accepting connection requests from you', code: 'REQUEST_NOT_ALLOWED' });
     }
     const reverse = await prisma.friendship.findFirst({ where: { initiatorId: target.id, receiverId: userId } });
-    if (reverse?.status === 'accepted') return res.status(200).json({ success: true, data: { request: reverse, connected: true } });
-    if (reverse?.status === 'pending') {
-      const accepted = await prisma.friendship.update({ where: { id: reverse.id }, data: { status: 'accepted' }, include: { initiator: { select: userSelect }, receiver: { select: userSelect } } });
+    if (reverse?.status === 'accepted' || reverse?.status === 'pending') {
+      const accepted = await prisma.$transaction(async (tx) => {
+        let connection = reverse;
+        if (reverse.status === 'pending') {
+          const claimed = await tx.friendship.updateMany({ where: { id: reverse.id, status: 'pending' }, data: { status: 'accepted' } });
+          if (!claimed.count) throw Object.assign(new Error('Connection request has already been handled'), { code: 'REQUEST_CHANGED' });
+          connection = await tx.friendship.findUnique({ where: { id: reverse.id }, include: { initiator: { select: userSelect }, receiver: { select: userSelect } } });
+        }
+        await tx.friendship.updateMany({ where: { initiatorId: userId, receiverId: target.id, status: 'pending' }, data: { status: 'declined' } });
+        return connection;
+      });
       return res.status(200).json({ success: true, data: { request: accepted, connected: true } });
     }
     const existing = await prisma.friendship.findFirst({ where: { initiatorId: userId, receiverId: target.id } });
@@ -83,11 +91,17 @@ router.post('/requests/:requestId/accept', async (req, res) => {
   try {
     const request = await prisma.friendship.findUnique({ where: { id: req.params.requestId } });
     if (!request || request.receiverId !== userId || request.status !== 'pending') return res.status(404).json({ error: 'Incoming request not found', code: 'REQUEST_NOT_FOUND' });
+    const blocked = await prisma.blockedUser.findFirst({
+      where: { OR: [{ blockerId: userId, blockedId: request.initiatorId }, { blockerId: request.initiatorId, blockedId: userId }] },
+      select: { id: true },
+    });
+    if (blocked) return res.status(403).json({ error: 'A blocked relationship cannot be accepted', code: 'USER_BLOCKED' });
     const updated = await prisma.friendship.update({ where: { id: request.id }, data: { status: 'accepted' }, include: { initiator: { select: userSelect }, receiver: { select: userSelect } } });
     await prisma.friendship.updateMany({ where: { initiatorId: userId, receiverId: request.initiatorId, status: 'pending' }, data: { status: 'declined' } });
     res.json({ success: true, data: { connection: updated } });
   } catch (error) {
     console.error('Accept connection request error:', error);
+    if (error?.code === 'REQUEST_CHANGED') return res.status(409).json({ error: error.message, code: error.code });
     res.status(500).json({ error: 'Could not accept request', code: 'REQUEST_ERROR' });
   }
 });
