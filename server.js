@@ -31,7 +31,6 @@ import connectionRoutes from './connections.js';
 import messageRequestRoutes from './messageRequests.js';
 import groupInvitationRoutes from './groupInvitations.js';
 import privacyRoutes from './privacy.js';
-import discoverRoutes from './discover.js';
 
 dotenv.config();
 
@@ -126,7 +125,6 @@ app.use('/api/connections', authenticateToken, connectionRoutes);
 app.use('/api/message-requests', authenticateToken, messageRequestRoutes);
 app.use('/api/group-invitations', authenticateToken, groupInvitationRoutes);
 app.use('/api/privacy', authenticateToken, privacyRoutes);
-app.use('/api/discover', discoverRoutes);
 app.use('/api/ai', authenticateToken, aiLimiter, aiRoutes);
 app.use('/api/notifications', authenticateToken, notificationRoutes);
 

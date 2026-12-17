@@ -39,14 +39,8 @@ export const initPresenceHandler = (io, prismaClient) => {
         if (!roomAccess) return;
         let allowed = false;
         if (action === 'readReceipts') {
-          const blocked = await prismaClient.blockedUser.findFirst({
-            where: { OR: [{ blockerId: targetSocket.userId, blockedId: ownerId }, { blockerId: ownerId, blockedId: targetSocket.userId }] },
-            select: { id: true },
-          });
-          if (!blocked) {
-            const settings = await prismaClient.userSettings.findUnique({ where: { userId: ownerId }, select: { showReadReceipts: true } });
-            allowed = settings?.showReadReceipts !== false;
-          }
+          const settings = await prismaClient.userSettings.findUnique({ where: { userId: ownerId }, select: { showReadReceipts: true } });
+          allowed = settings?.showReadReceipts !== false;
         } else {
           allowed = await canUserPerformAction(prismaClient, { actorId: targetSocket.userId, ownerId, action });
         }

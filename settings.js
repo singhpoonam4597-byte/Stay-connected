@@ -43,9 +43,7 @@ export function validateSettingsPayload(body) {
     updateData.allowUnknownMessages = body.allowUnknownMessages;
     if (body.whoCanMessage === undefined) updateData.whoCanMessage = body.allowUnknownMessages ? 'everyone' : 'connections';
   }
-  if (body.whoCanSeeOnlineStatus !== undefined) {
-    updateData.showOnlineStatus = body.whoCanSeeOnlineStatus !== 'nobody';
-  } else if (body.showOnlineStatus !== undefined) {
+  if (body.showOnlineStatus !== undefined && body.whoCanSeeOnlineStatus === undefined) {
     updateData.whoCanSeeOnlineStatus = body.showOnlineStatus ? 'everyone' : 'nobody';
   }
   if (body.theme !== undefined) {
