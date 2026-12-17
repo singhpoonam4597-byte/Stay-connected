@@ -2,7 +2,6 @@ import express from 'express';
 import { prisma } from './prisma.js';
 import { authenticateToken } from './auth.js';
 import { createAndBroadcastMessage, serializeMessage } from './messageService.js';
-import { authorizeMessageAccess } from './permissionService.js';
 
 const router = express.Router();
 
@@ -12,13 +11,6 @@ function getIo(req) {
   } catch {
     return null;
   }
-}
-
-async function canAccessMessage(req, res, message) {
-  const userId = req.user?.id || req.userId;
-  if (await authorizeMessageAccess(prisma, message, userId)) return true;
-  res.status(403).json({ error: 'You do not have access to this message', code: 'NO_ACCESS' });
-  return false;
 }
 
 async function sendConversationMessage(req, res) {
@@ -112,7 +104,6 @@ router.patch('/:messageId', authenticateToken, async (req, res) => {
     if (!message || message.isDeleted) {
       return res.status(404).json({ error: 'Message not found', code: 'NOT_FOUND' });
     }
-    if (!(await canAccessMessage(req, res, message))) return;
     if (message.senderId !== userId) {
       return res.status(403).json({ error: 'You can only edit your own messages', code: 'NOT_AUTHORIZED' });
     }
@@ -157,8 +148,6 @@ router.delete('/:messageId', authenticateToken, async (req, res) => {
     if (!message) {
       return res.status(404).json({ error: 'Message not found', code: 'NOT_FOUND' });
     }
-
-    if (!(await canAccessMessage(req, res, message))) return;
 
     if (scope === 'me' || scope === 'forMe') {
       await prisma.messageHide.upsert({
@@ -221,7 +210,6 @@ router.post('/:messageId/react', authenticateToken, async (req, res) => {
     if (!message || message.isDeleted) {
       return res.status(404).json({ error: 'Message not found', code: 'NOT_FOUND' });
     }
-    if (!(await canAccessMessage(req, res, message))) return;
 
     const existingReaction = await prisma.reaction.findUnique({
       where: { messageId_userId_emoji: { messageId, userId, emoji } },
@@ -261,10 +249,6 @@ router.delete('/:messageId/react/:emoji', authenticateToken, async (req, res) =>
     const userId = req.user?.id || req.userId;
     const { messageId, emoji } = req.params;
 
-    const message = await prisma.message.findUnique({ where: { id: messageId } });
-    if (!message || message.isDeleted) return res.status(404).json({ error: 'Message not found', code: 'NOT_FOUND' });
-    if (!(await canAccessMessage(req, res, message))) return;
-
     const reaction = await prisma.reaction.findUnique({
       where: { messageId_userId_emoji: { messageId, userId, emoji } },
     });
@@ -283,9 +267,6 @@ router.delete('/:messageId/react/:emoji', authenticateToken, async (req, res) =>
       },
     });
 
-    const room = message.conversationId ? `conversation:${message.conversationId}` : `group:${message.groupId}`;
-    try { getIo(req)?.to(room).emit('message:reaction', { message: updatedMessage, messageId }); } catch (_) {}
-
     res.status(200).json({ success: true, data: { message: updatedMessage } });
   } catch (error) {
     console.error('Remove reaction error:', error);
@@ -302,8 +283,6 @@ router.post('/:messageId/pin', authenticateToken, async (req, res) => {
     if (!message || message.isDeleted) {
       return res.status(404).json({ error: 'Message not found', code: 'NOT_FOUND' });
     }
-
-    if (!(await canAccessMessage(req, res, message))) return;
 
     if (message.groupId) {
       const group = await prisma.group.findUnique({
@@ -330,22 +309,14 @@ router.post('/:messageId/pin', authenticateToken, async (req, res) => {
 
 router.delete('/:messageId/pin', authenticateToken, async (req, res) => {
   try {
-    const userId = req.user?.id || req.userId;
     const { messageId } = req.params;
 
     const message = await prisma.message.findUnique({ where: { id: messageId } });
     if (!message) {
       return res.status(404).json({ error: 'Message not found', code: 'NOT_FOUND' });
     }
-    if (!(await canAccessMessage(req, res, message))) return;
     if (!message.isPinned) {
       return res.status(400).json({ error: 'Message is not pinned', code: 'NOT_PINNED' });
-    }
-
-    if (message.groupId) {
-      const group = await prisma.group.findUnique({ where: { id: message.groupId }, select: { createdById: true } });
-      const member = await prisma.groupMember.findFirst({ where: { groupId: message.groupId, userId }, select: { role: true } });
-      if (!member || (member.role !== 'admin' && group?.createdById !== userId)) return res.status(403).json({ error: 'You do not have permission to unpin messages', code: 'NOT_AUTHORIZED' });
     }
 
     const unpinnedMessage = await prisma.message.update({
